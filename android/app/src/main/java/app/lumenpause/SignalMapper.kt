@@ -5,7 +5,10 @@ import com.presagetech.smartspectra.proto.MetricsProto
 import org.json.JSONObject
 
 private const val WINDOW_MICROS = 8_000_000L
+private const val MIN_TRACE_SAMPLES = 4
+private const val MIN_TRACE_SPAN = 1e-3f
 private const val BLINK_HOLD_MS = 1_200L
+private const val TIMESTAMP_RESET_TOLERANCE_MICROS = 2_000_000L
 
 class SignalMapper {
     private data class Sample(val timestamp: Long, val value: Float)
@@ -33,14 +36,27 @@ class SignalMapper {
         if (value != null && value.isFinite()) value.toDouble() else 0.0
 
     fun map(metrics: MetricsProto.Metrics): JSONObject {
+        val nowMs = SystemClock.elapsedRealtime()
+
         metrics.breathing.rateList
             .filter { it.timestamp > 0L }
             .maxByOrNull { it.timestamp }
             ?.let { rate = it }
 
-        metrics.breathing.upperTraceList
-            .filter { it.timestamp > lastTraceTimestamp && it.value.isFinite() }
+        val validTrace = metrics.breathing.upperTraceList
+            .filter { it.timestamp > 0L && it.value.isFinite() }
             .sortedBy { it.timestamp }
+
+        val newestTraceTs = validTrace.lastOrNull()?.timestamp
+        if (newestTraceTs != null && lastTraceTimestamp > 0L &&
+            newestTraceTs + TIMESTAMP_RESET_TOLERANCE_MICROS < lastTraceTimestamp
+        ) {
+            trace.clear()
+            lastTraceTimestamp = 0L
+        }
+
+        validTrace
+            .filter { it.timestamp > lastTraceTimestamp }
             .forEach { sample ->
                 trace.addLast(Sample(sample.timestamp, sample.value))
                 lastTraceTimestamp = sample.timestamp
@@ -54,26 +70,45 @@ class SignalMapper {
         }
 
         val phase: Float = run {
+            if (trace.size < MIN_TRACE_SAMPLES) return@run 0.5f
             val current = trace.lastOrNull()?.value ?: return@run 0.5f
             val low = trace.minOf { it.value }
             val high = trace.maxOf { it.value }
-            if (high - low > 1e-6f) ((current - low) / (high - low)).coerceIn(0f, 1f) else 0.5f
+            val span = high - low
+            if (span.isFinite() && span >= MIN_TRACE_SPAN) {
+                ((current - low) / span).coerceIn(0f, 1f)
+            } else {
+                0.5f
+            }
         }
 
-        metrics.face.blinkingList
-            .filter { it.timestamp > lastBlinkTimestamp }
+        val validBlinks = metrics.face.blinkingList
+            .filter { it.timestamp > 0L }
             .sortedBy { it.timestamp }
+
+        val newestBlinkTs = validBlinks.lastOrNull()?.timestamp
+        if (newestBlinkTs != null && lastBlinkTimestamp > 0L &&
+            newestBlinkTs + TIMESTAMP_RESET_TOLERANCE_MICROS < lastBlinkTimestamp
+        ) {
+            blinkWasOn = false
+            lastBlinkTimestamp = 0L
+        }
+
+        validBlinks
+            .filter { it.timestamp > lastBlinkTimestamp }
             .forEach { sample ->
                 if (sample.detected && !blinkWasOn) {
                     blinkCount += 1
-                    lastBlinkAtMs = SystemClock.elapsedRealtime()
+                    lastBlinkAtMs = nowMs
                 }
                 blinkWasOn = sample.detected
                 lastBlinkTimestamp = sample.timestamp
             }
 
-        val blinking = lastBlinkAtMs != 0L &&
-            SystemClock.elapsedRealtime() - lastBlinkAtMs < BLINK_HOLD_MS
+        val blinking = lastBlinkAtMs != 0L && (nowMs - lastBlinkAtMs) < BLINK_HOLD_MS
+        if (!blinking && nowMs - lastBlinkAtMs >= BLINK_HOLD_MS) {
+            lastBlinkAtMs = 0L
+        }
 
         val current = rate
         val stable = current != null && current.stable && finite(current.confidence) > 0.0
